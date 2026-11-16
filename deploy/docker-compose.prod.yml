@@ -40,11 +40,15 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+    # About three days of logs. Docker rotates by size, not age: 50 MB lasted
+    # four hours, so on 16 Nov the minutes before a label wedge were already
+    # gone by the time anybody asked why. Receipts and app-state retries write
+    # roughly 12 MB an hour across the fleet; 1 GB keeps three days with room.
     logging:
       driver: json-file
       options:
-        max-size: '10m'
-        max-file: '5'
+        max-size: '100m'
+        max-file: '10'
 
   web:
     build:
