@@ -568,12 +568,23 @@ func (r *Repo) ApplyWAConversationState(ctx context.Context, s WAConversationSta
 // SetConversationReadState handles a chat being read or un-read elsewhere —
 // MarkChatAsRead from another device, or a read-self receipt.
 //
+// `until` is when that happened, and only messages that had arrived by then are
+// marked. A read says nothing about what came after it: without the bound, a
+// receipt or app-state action about an old message cleared a customer's newer
+// one before anybody had seen it, and the chat looked answered.
+//
 // Marking read also stamps read_at on the inbound messages that were still
 // unread, so the state survives a restart instead of living only in a counter.
 // Both statements run in one transaction: a counter cleared without the
 // messages following would report zero unread over messages that still look
 // unread individually.
-func (r *Repo) SetConversationReadState(ctx context.Context, accountID uuid.UUID, chatJID string, read bool) error {
+func (r *Repo) SetConversationReadState(
+	ctx context.Context, accountID uuid.UUID, chatJID string, read bool, until time.Time,
+) error {
+	if until.IsZero() {
+		until = time.Now().UTC()
+	}
+
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -582,24 +593,43 @@ func (r *Repo) SetConversationReadState(ctx context.Context, accountID uuid.UUID
 
 	var conversationID uuid.UUID
 	err = tx.QueryRow(ctx, `
-		update public.conversations
-		   set unread_count  = case when $3 then 0 else unread_count end,
-		       marked_unread = not $3,
-		       updated_at    = now()
+		select id from public.conversations
 		 where account_id = $1 and (chat_jid = $2 or pn_jid = $2)
-		returning id`, accountID, chatJID, read).Scan(&conversationID)
+		   for update`, accountID, chatJID).Scan(&conversationID)
 	if err != nil {
 		return mapErr(err)
 	}
 
-	if read {
+	if !read {
 		if _, err := tx.Exec(ctx, `
-			update public.messages
-			   set read_at = coalesce(read_at, now())
-			 where conversation_id = $1 and from_me = false and read_at is null`,
-			conversationID); err != nil {
+			update public.conversations
+			   set marked_unread = true, updated_at = now()
+			 where id = $1`, conversationID); err != nil {
 			return err
 		}
+		return tx.Commit(ctx)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		update public.messages
+		   set read_at = coalesce(read_at, now())
+		 where conversation_id = $1 and from_me = false and read_at is null
+		   and timestamp <= $2`, conversationID, until); err != nil {
+		return err
+	}
+
+	// Lowered to what arrived afterwards, never raised: the stored counter can
+	// be WhatsApp's own figure, which covers messages we do not hold.
+	if _, err := tx.Exec(ctx, `
+		update public.conversations
+		   set unread_count  = least(unread_count, (
+		           select count(*) from public.messages
+		            where conversation_id = $1 and from_me = false
+		              and read_at is null and timestamp > $2)),
+		       marked_unread = false,
+		       updated_at    = now()
+		 where id = $1`, conversationID, until); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

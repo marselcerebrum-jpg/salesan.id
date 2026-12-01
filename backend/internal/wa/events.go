@@ -154,7 +154,7 @@ func (s *Session) handleMarkChatAsRead(evt *events.MarkChatAsRead) {
 	s.log.Info("chat read state from phone",
 		"chat", chat, "read", read, "from_full_sync", evt.FromFullSync)
 
-	if err := s.mgr.repo.SetConversationReadState(ctx, s.AccountID, chat, read); err != nil {
+	if err := s.mgr.repo.SetConversationReadState(ctx, s.AccountID, chat, read, evt.Timestamp); err != nil {
 		s.log.Warn("apply read state", "chat", chat, "err", err)
 		return
 	}
@@ -857,9 +857,24 @@ func (s *Session) applyReadSelf(ctx context.Context, waIDs []string, chatJID str
 	}
 
 	if len(convIDs) == 0 {
+		// Nothing changed, which is two different things. If the ids are stored
+		// they were already read — WhatsApp repeats receipts, one per linked
+		// device and again on reconnect — and there is nothing left to do.
+		// Taking this for "not stored" cleared the whole chat, including a
+		// customer's newer message nobody had opened.
+		known, err := s.mgr.repo.ConversationIDsForWAMessages(ctx, s.AccountID, waIDs)
+		if err != nil {
+			s.log.Warn("look up read-self messages", "chat", chatJID, "err", err)
+			return
+		}
+		if len(known) > 0 {
+			return
+		}
+
 		// None of those ids are stored. Fall back to the chat JID so a receipt
-		// for messages outside the window still clears the badge.
-		if err := s.mgr.repo.SetConversationReadState(ctx, s.AccountID, chatJID, true); err != nil {
+		// for messages outside the window still clears the badge, up to the
+		// moment of the read and no further.
+		if err := s.mgr.repo.SetConversationReadState(ctx, s.AccountID, chatJID, true, at); err != nil {
 			s.log.Debug("read-self receipt matched no stored message and no chat",
 				"chat", chatJID, "err", err)
 			return
