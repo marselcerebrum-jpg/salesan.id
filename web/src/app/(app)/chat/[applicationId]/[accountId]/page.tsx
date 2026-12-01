@@ -63,7 +63,7 @@ import {
   unassignLabel,
 } from '@/lib/api';
 import { ACCOUNT_STATUS_LABEL, accountStatusTone, conversationTitle } from '@/lib/format';
-import { usePresenceAnnounce, useRealtimeEvent } from '@/lib/realtime';
+import { usePresenceAnnounce, useRealtimeEvent, useRealtimeRefresh } from '@/lib/realtime';
 import { sendErrorMessage } from '@/lib/sendError';
 import type {
   Account,
@@ -558,8 +558,6 @@ function Inbox() {
           : [...prev, payload.message],
       );
     }
-    void mutateList();
-    void mutateCounts();
   });
 
   useRealtimeEvent<MessageStatusPayload>('message.status', (payload) => {
@@ -579,10 +577,28 @@ function Inbox() {
     );
   });
 
-  useRealtimeEvent('conversation.updated', () => {
-    void mutateList();
-    void mutateCounts();
-  });
+  /*
+   * The list and its counts, refreshed for this number only and at most every
+   * three seconds.
+   *
+   * Both events reach every tab for every number in the workspace, and this
+   * used to refetch on all of them: on 30 Nov one office asked for the list
+   * and the counts about 92,000 times each inside an hour, which kept the
+   * database busy enough that opening a chat sat on "Memuat pesan". The open
+   * thread is not throttled; its new message is appended above, at once.
+   */
+  useRealtimeRefresh(
+    ['message.new', 'conversation.updated'],
+    () => {
+      void mutateList();
+      void mutateCounts();
+    },
+    3_000,
+    (payload) => {
+      const id = (payload as { account_id?: string } | null)?.account_id;
+      return !id || id === accountId;
+    },
+  );
 
   // Another tab hid a message. Drop it here too.
   useRealtimeEvent<MessageHiddenPayload>('message.hidden', (payload) => {

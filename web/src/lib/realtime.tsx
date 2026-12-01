@@ -233,6 +233,8 @@ export function useRealtimeRefresh(
   types: RealtimeEventType | RealtimeEventType[],
   refresh: () => void,
   minIntervalMs = 30_000,
+  /** Events this returns false for are ignored altogether. */
+  accept?: (payload: unknown) => boolean,
 ) {
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
@@ -246,7 +248,8 @@ export function useRealtimeRefresh(
     [],
   );
 
-  useRealtimeEvent(types, () => {
+  useRealtimeEvent(types, (payload) => {
+    if (accept && !accept(payload)) return;
     if (pending.current) return;
     const wait = lastRun.current + minIntervalMs - Date.now();
     if (wait <= 0) {
