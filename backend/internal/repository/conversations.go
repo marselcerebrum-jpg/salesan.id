@@ -819,20 +819,50 @@ func (r *Repo) UpsertGroupMembers(ctx context.Context, conversationID uuid.UUID,
 	if len(members) == 0 {
 		return nil
 	}
-	batchJIDs := make([]string, 0, len(members))
+	// One statement for the whole group, and a row is rewritten only when
+	// something on it differs. Sent one member at a time it was a round trip
+	// each, 18,000 of them for one number on every reconnect.
+	//
+	// A participant listed twice keeps the later entry, as writing them in turn
+	// did; a single statement may not touch the same row twice.
+	at := make(map[string]int, len(members))
+	var (
+		batchJIDs, phones, names []string
+		admins                   []bool
+	)
 	for _, m := range members {
-		batchJIDs = append(batchJIDs, m.JID)
-		if _, err := r.pool.Exec(ctx, `
-			insert into public.conversation_members
-			       (conversation_id, jid, phone_number, display_name, is_admin)
-			values ($1, $2, nullif($3, ''), nullif($4, ''), $5)
-			on conflict (conversation_id, jid) do update
-			   set phone_number = coalesce(nullif(excluded.phone_number, ''), public.conversation_members.phone_number),
-			       display_name = coalesce(nullif(excluded.display_name, ''), public.conversation_members.display_name),
-			       is_admin     = excluded.is_admin`,
-			conversationID, m.JID, m.PhoneNumber, m.DisplayName, m.IsAdmin); err != nil {
-			return err
+		i, seen := at[m.JID]
+		if !seen {
+			i = len(batchJIDs)
+			at[m.JID] = i
+			batchJIDs = append(batchJIDs, m.JID)
+			phones = append(phones, "")
+			names = append(names, "")
+			admins = append(admins, false)
 		}
+		if m.PhoneNumber != "" {
+			phones[i] = m.PhoneNumber
+		}
+		if m.DisplayName != "" {
+			names[i] = m.DisplayName
+		}
+		admins[i] = m.IsAdmin
+	}
+	if _, err := r.pool.Exec(ctx, `
+		insert into public.conversation_members as cm
+		       (conversation_id, jid, phone_number, display_name, is_admin)
+		select $1, t.jid, nullif(t.phone, ''), nullif(t.name, ''), t.admin
+		  from unnest($2::text[], $3::text[], $4::text[], $5::bool[]) as t(jid, phone, name, admin)
+		on conflict (conversation_id, jid) do update
+		   set phone_number = coalesce(excluded.phone_number, cm.phone_number),
+		       display_name = coalesce(excluded.display_name, cm.display_name),
+		       is_admin     = excluded.is_admin
+		 where (cm.phone_number, cm.display_name, cm.is_admin) is distinct from
+		       (coalesce(excluded.phone_number, cm.phone_number),
+		        coalesce(excluded.display_name, cm.display_name),
+		        excluded.is_admin)`,
+		conversationID, batchJIDs, phones, names, admins); err != nil {
+		return err
 	}
 	_, err := r.pool.Exec(ctx,
 		`delete from public.conversation_members where conversation_id = $1 and jid <> all($2)`,

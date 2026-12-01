@@ -201,6 +201,12 @@ func (s *Session) syncDirectory(ctx context.Context) (*SyncResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read contact store: %w", err)
 	}
+	// Read once so that entries already stored as they are can be passed over.
+	// Without it every entry is written, which is slower but not wrong.
+	stored, err := s.mgr.repo.LoadContactIndex(ctx, s.AccountID)
+	if err != nil {
+		s.log.Warn("load stored contacts", "err", err)
+	}
 	for jid, info := range contacts {
 		if ctx.Err() != nil {
 			return res, ctx.Err()
@@ -227,7 +233,7 @@ func (s *Session) syncDirectory(ctx context.Context) (*SyncResult, error) {
 			continue
 		}
 
-		if _, err := s.mgr.repo.UpsertContact(ctx, repository.UpsertContactInput{
+		entry := repository.UpsertContactInput{
 			WorkspaceID:  s.WorkspaceID,
 			AccountID:    s.AccountID,
 			JID:          bare.String(),
@@ -236,7 +242,12 @@ func (s *Session) syncDirectory(ctx context.Context) (*SyncResult, error) {
 			PushName:     sanitizeDisplayName(info.PushName),
 			BusinessName: sanitizeDisplayName(info.BusinessName),
 			IsBusiness:   info.BusinessName != "",
-		}); err != nil {
+		}
+		if stored.Unchanged(entry) {
+			res.Contacts++
+			continue
+		}
+		if _, err := s.mgr.repo.UpsertContact(ctx, entry); err != nil {
 			s.log.Warn("sync contact", "jid", bare.String(), "err", err)
 			continue
 		}
