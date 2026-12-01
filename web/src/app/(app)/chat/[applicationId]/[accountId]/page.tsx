@@ -578,8 +578,9 @@ function Inbox() {
   });
 
   /*
-   * The list and its counts, refreshed for this number only and at most every
-   * three seconds.
+   * The list and its counts, refreshed for this number only: the list at most
+   * every three seconds, the counts behind the filter chips every five.
+   * Anything the operator does here still refreshes both at once.
    *
    * Both events reach every tab for every number in the workspace, and this
    * used to refetch on all of them: on 30 Nov one office asked for the list
@@ -587,17 +588,21 @@ function Inbox() {
    * database busy enough that opening a chat sat on "Memuat pesan". The open
    * thread is not throttled; its new message is appended above, at once.
    */
+  const forThisNumber = (payload: unknown) => {
+    const id = (payload as { account_id?: string } | null)?.account_id;
+    return !id || id === accountId;
+  };
   useRealtimeRefresh(
     ['message.new', 'conversation.updated'],
-    () => {
-      void mutateList();
-      void mutateCounts();
-    },
+    () => void mutateList(),
     3_000,
-    (payload) => {
-      const id = (payload as { account_id?: string } | null)?.account_id;
-      return !id || id === accountId;
-    },
+    forThisNumber,
+  );
+  useRealtimeRefresh(
+    ['message.new', 'conversation.updated'],
+    () => void mutateCounts(),
+    5_000,
+    forThisNumber,
   );
 
   // Another tab hid a message. Drop it here too.

@@ -20,10 +20,9 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if _, err := s.repo.GetAccount(r.Context(), user.WorkspaceID, accountID); err != nil {
-		writeAppError(w, err)
-		return
-	}
+	// No account lookup here: requireAccountScope has already refused a number
+	// outside this workspace or the caller's applications. A second one, which
+	// also totals every chat on the number, ran on every list refresh.
 
 	filter := models.ConversationFilter{
 		AccountID:    accountID,

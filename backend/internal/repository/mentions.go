@@ -156,18 +156,28 @@ type GroupMemberProfile struct {
 // Built from the stored member list, filled out with whatever the contact book
 // knows and with the most recent name a message carried — the same resolution
 // order used above the bubbles, so the two never disagree.
+//
+// The last-message time is aggregated once for the whole thread and joined on.
+// As a subquery per member it re-read every message of the group once for each
+// of them: 12.6 seconds on a group of 1,339 members and 6,634 messages, against
+// 0.06 for the same rows this way.
 func (r *Repo) GroupMembers(ctx context.Context, workspaceID, conversationID uuid.UUID) ([]GroupMemberProfile, error) {
 	rows, err := r.pool.Query(ctx, `
 		select mem.jid,
 		       `+memberPhoneExpr+` as phone_number,
 		       coalesce(`+memberNameExpr+`, `+memberPhoneExpr+`, '') as display_name,
 		       mem.is_admin,
-		       (select max(m.timestamp) from public.messages m
-		         where m.conversation_id = mem.conversation_id
-		           and coalesce(m.participant_jid, m.sender_jid) = mem.jid)
+		       seen.last_at
 		  from public.conversation_members mem
 		  join public.conversations c on c.id = mem.conversation_id`+
 		memberContactJoin+`
+		  left join (
+		       select coalesce(m.participant_jid, m.sender_jid) as jid,
+		              max(m.timestamp) as last_at
+		         from public.messages m
+		        where m.conversation_id = $1
+		        group by 1
+		  ) seen on seen.jid = mem.jid
 		 where mem.conversation_id = $1 and c.workspace_id = $2
 		 order by mem.is_admin desc, display_name = '', lower(display_name)`,
 		conversationID, workspaceID)
