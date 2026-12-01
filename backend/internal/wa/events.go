@@ -223,16 +223,46 @@ func (s *Session) onConnected() {
 	// This runs on every connect, not just the first: while the socket was down
 	// the phone may have added, renamed or removed labels, and nothing else
 	// would tell us about those.
-	go func() {
-		syncCtx, syncCancel := context.WithTimeout(s.mgr.rootCtx, 5*time.Minute)
-		defer syncCancel()
+	go s.syncAfterConnect()
+}
 
-		if err := s.SyncDirectory(syncCtx); err != nil {
+// syncAfterConnect catches up on contacts, groups, labels and read state.
+//
+// Labels go first on a number that already has its chats. They used to wait
+// behind the directory and share one five minute limit with it, so a number
+// with large groups ran out of time before its labels were ever read: after the
+// restart on 1 Dec, 26 of 38 numbers did. A number with no chats yet keeps the
+// old order, because a label can only be attached to a chat that is stored.
+//
+// Each stage has its own limit, so one that overruns cannot take the next with
+// it.
+func (s *Session) syncAfterConnect() {
+	stage := func(limit time.Duration, run func(context.Context)) {
+		ctx, cancel := context.WithTimeout(s.mgr.rootCtx, limit)
+		defer cancel()
+		run(ctx)
+	}
+	directory := func(ctx context.Context) {
+		if err := s.SyncDirectory(ctx); err != nil {
 			s.log.Warn("initial directory sync failed", "err", err)
 		}
-		s.reconcileLabels(syncCtx, "connect")
-		s.reconcileReadState(syncCtx, "connect")
-	}()
+	}
+	labels := func(ctx context.Context) { s.reconcileLabels(ctx, "connect") }
+
+	hasChats := false
+	stage(eventTimeout, func(ctx context.Context) {
+		account, err := s.mgr.repo.GetAccount(ctx, s.WorkspaceID, s.AccountID)
+		hasChats = err == nil && account.ConversationCount > 0
+	})
+
+	if hasChats {
+		stage(3*time.Minute, labels)
+		stage(5*time.Minute, directory)
+	} else {
+		stage(5*time.Minute, directory)
+		stage(3*time.Minute, labels)
+	}
+	stage(3*time.Minute, func(ctx context.Context) { s.reconcileReadState(ctx, "connect") })
 }
 
 func (s *Session) onPairSuccess(evt *events.PairSuccess) {

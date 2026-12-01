@@ -700,8 +700,13 @@ func (s *Session) handleAppStateSyncError(evt *events.AppStateSyncError) {
 		}
 	}
 
-	_ = s.mgr.repo.SetLabelSyncState(ctx, s.AccountID, LabelSyncSyncing, "")
-	s.broadcastSyncState(ctx, LabelSyncSyncing, "")
+	// Repaired whichever collection failed; announced only for the one that
+	// holds labels, since that is what the badge names.
+	labels := evt.Name == appstate.WAPatchRegular
+	if labels {
+		_ = s.mgr.repo.SetLabelSyncState(ctx, s.AccountID, LabelSyncSyncing, "")
+		s.broadcastSyncState(ctx, LabelSyncSyncing, "")
+	}
 
 	// Polite first, forceful once politeness has demonstrably failed.
 	//
@@ -736,9 +741,16 @@ func (s *Session) handleAppStateSyncError(evt *events.AppStateSyncError) {
 	sent, err := s.requestAppStateRecovery(ctx, evt.Name, force)
 	if err != nil {
 		s.log.Warn("automatic app state recovery failed", "patch", evt.Name, "err", err)
-		_ = s.mgr.repo.SetLabelSyncState(ctx, s.AccountID, LabelSyncFailed, err.Error())
-		s.broadcastSyncState(ctx, LabelSyncFailed, err.Error())
+		if labels {
+			_ = s.mgr.repo.SetLabelSyncState(ctx, s.AccountID, LabelSyncFailed, err.Error())
+			s.broadcastSyncState(ctx, LabelSyncFailed, err.Error())
+		}
 		return
+	}
+	if labels {
+		// Whether or not a request went out just now, "syncing" needs an end.
+		s.labelRecoverySince.CompareAndSwap(0, time.Now().Unix())
+		s.settleAfterGrace("app_state_error")
 	}
 	if sent {
 		s.log.Info("automatic app state recovery requested", "patch", evt.Name, "forced", force)
@@ -900,6 +912,10 @@ func (s *Session) reconcileLabels(ctx context.Context, reason string) {
 	// that is not the page anyone works in.
 	s.healProvenWedge(ctx, reason)
 
+	// The badge says "label", so only the collection labels live in may move
+	// it. See labelOnly.
+	outcome = labelOnly(outcome)
+
 	switch {
 	case len(outcome.Errors) > 0:
 		detail := errorsJoin(outcome.Errors)
@@ -929,36 +945,14 @@ func (s *Session) reconcileLabels(ctx context.Context, reason string) {
 		since := s.labelRecoverySince.Load()
 		if since == 0 {
 			s.labelRecoverySince.Store(time.Now().Unix())
+			s.settleAfterGrace(reason)
 			break
 		}
 		waited := time.Since(time.Unix(since, 0))
 		if waited < labelRecoveryGrace {
 			break
 		}
-
-		// Past the grace there are two different situations wearing one badge,
-		// and collapsing them is what let this rot for days: thirty-eight
-		// numbers all reading "synced" while seven could not read their labels
-		// at all and two held none whatsoever.
-		//
-		// While attempts remain, settling to synced is honest — the set on
-		// screen is the last one WhatsApp gave us and a refresh is merely
-		// outstanding. Once they are spent, nothing further will happen without
-		// a person, and a badge that says "synced" is the only thing standing
-		// between that person and the thirty seconds it takes to fix.
-		if s.appStateForceSpent(appstate.WAPatchRegular) {
-			const detail = "Label tidak bisa dibaca dari HP. Buka WhatsApp di HP nomor ini, " +
-				"biarkan terbuka, lalu tekan Sinkron."
-			s.log.Warn("forced re-reads spent and the phone has not answered; asking for the operator",
-				"reason", reason, "waited", waited.Round(time.Second))
-			_ = s.mgr.repo.SetLabelSyncState(ctx, s.AccountID, LabelSyncFailed, detail)
-			s.broadcastSyncState(ctx, LabelSyncFailed, detail)
-			break
-		}
-
-		s.log.Warn("phone has not answered the label recovery; settling the indicator",
-			"reason", reason, "waited", waited.Round(time.Second))
-		s.settleLabelIndicator(ctx)
+		s.settleLabelRecovery(ctx, reason, waited)
 
 	case len(outcome.Wedged) > 0:
 		// Skipped on purpose, because the collection is stuck at a patch
@@ -1047,12 +1041,95 @@ func (s *Session) recordLabelReadability(ctx context.Context, outcome appStateOu
 	}
 }
 
+// labelOnly narrows a pass's outcome to the collection labels live in.
+//
+// A pass also reads contact names (regular_high) and read state and archive
+// flags (regular_low). Those still matter and are still repaired, but the
+// indicator reads "Menyinkronkan label", and it was following all three: on
+// 1 Dec nine numbers showed it for a whole ten minutes, waiting on the phone to
+// resend read state while their labels had already been read.
+//
+// An error that names neither of the other two collections is kept, since a
+// cancelled or expired pass did not read the labels either.
+func labelOnly(o appStateOutcome) appStateOutcome {
+	label := string(appstate.WAPatchRegular)
+	keep := func(names []string) []string {
+		if slices.Contains(names, label) {
+			return []string{label}
+		}
+		return nil
+	}
+	out := appStateOutcome{
+		OK:         keep(o.OK),
+		Recovering: keep(o.Recovering),
+		Stale:      keep(o.Stale),
+		Wedged:     keep(o.Wedged),
+	}
+	for _, err := range o.Errors {
+		text := err.Error()
+		if strings.HasPrefix(text, string(appstate.WAPatchRegularLow)+":") ||
+			strings.HasPrefix(text, string(appstate.WAPatchRegularHigh)+":") {
+			continue
+		}
+		out.Errors = append(out.Errors, err)
+	}
+	return out
+}
+
+// settleAfterGrace ends the "syncing" claim once the grace period is up, if the
+// phone still has not answered. Left to the periodic pass, that took ten
+// minutes.
+func (s *Session) settleAfterGrace(reason string) {
+	time.AfterFunc(labelRecoveryGrace, func() {
+		since := s.labelRecoverySince.Load()
+		if since == 0 || !s.IsConnected() {
+			return // answered, or the connection this was about is gone
+		}
+		select {
+		case <-s.done:
+			return
+		default:
+		}
+		ctx, cancel := context.WithTimeout(s.mgr.rootCtx, eventTimeout)
+		defer cancel()
+		s.settleLabelRecovery(ctx, reason, time.Since(time.Unix(since, 0)))
+	})
+}
+
+// settleLabelRecovery decides what the badge says when the phone has not sent
+// the labels back in time.
+//
+// There are two different situations wearing one badge, and collapsing them is
+// what let this rot for days: thirty-eight numbers all reading "synced" while
+// seven could not read their labels at all and two held none whatsoever.
+//
+// While attempts remain, settling to synced is honest — the set on screen is
+// the last one WhatsApp gave us and a refresh is merely outstanding. Once they
+// are spent, nothing further will happen without a person, and a badge that
+// says "synced" is the only thing standing between that person and the thirty
+// seconds it takes to fix.
+func (s *Session) settleLabelRecovery(ctx context.Context, reason string, waited time.Duration) {
+	if s.appStateForceSpent(appstate.WAPatchRegular) {
+		const detail = "Label tidak bisa dibaca dari HP. Buka WhatsApp di HP nomor ini, " +
+			"biarkan terbuka, lalu tekan Sinkron."
+		s.log.Warn("forced re-reads spent and the phone has not answered; asking for the operator",
+			"reason", reason, "waited", waited.Round(time.Second))
+		_ = s.mgr.repo.SetLabelSyncState(ctx, s.AccountID, LabelSyncFailed, detail)
+		s.broadcastSyncState(ctx, LabelSyncFailed, detail)
+		return
+	}
+
+	s.log.Warn("phone has not answered the label recovery; settling the indicator",
+		"reason", reason, "waited", waited.Round(time.Second))
+	s.settleLabelIndicator(ctx)
+}
+
 // labelRecoveryGrace is how long the indicator may claim to be syncing while
 // waiting for the phone to resend its app state.
 //
 // Short, because the phone normally answers within seconds. Passing it does not
 // mean anything is broken; it means the wait has stopped being news, and the
-// reconciler settles the badge on its next pass.
+// badge is settled then.
 const labelRecoveryGrace = 2 * time.Minute
 
 func errorsJoin(errs []error) string {
