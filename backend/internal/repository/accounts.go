@@ -44,7 +44,8 @@ const accountFrom = `
 	        and c.type <> 'status'
 	) cv on true`
 
-// accountMessageCount counts every message on the number, for the account list.
+// accountMessageCount counts every message on the number, for the one-account
+// detail read (GetAccountWithMessageCount).
 //
 // Kept out of GetAccount. That is the permission check in front of every
 // conversation list, label read and status page, called several times a
@@ -112,7 +113,11 @@ func (r *Repo) ListAccounts(ctx context.Context, sc Scope, f models.AccountFilte
 			len(args), len(args), len(args)))
 	}
 
-	q := "select " + accountColumns + accountFrom + accountMessageCount +
+	// No message count here: the list is read by every open tab and, with the
+	// count, each call walked every message of every number it returned, one to
+	// four seconds apiece, about half the database's working time on 2 Dec. The
+	// only screen that shows the total fetches it for the one number it opens.
+	q := "select " + accountColumns + accountFrom + accountNoMessageCount +
 		" where " + strings.Join(where, " and ") +
 		" order by app.sort_order asc nulls last, a.created_at asc"
 

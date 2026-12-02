@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { ErrorNote, StatusPill } from '@/components/ui/Primitives';
-import { logoutAccount, syncAccount, updateAccount } from '@/lib/api';
+import { getAccount, logoutAccount, syncAccount, updateAccount } from '@/lib/api';
 import { ACCOUNT_STATUS_LABEL, accountStatusTone } from '@/lib/format';
 import type { Account, Application } from '@/lib/types';
 
@@ -33,6 +33,25 @@ export function AccountDetailModal({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+
+  // The list no longer carries the message total (counting it for every number
+  // on every refresh was what kept the database busy), so it is read here, once,
+  // for the one number being looked at.
+  const [totalMessages, setTotalMessages] = useState<number | null>(null);
+  const accountId = account?.id;
+  useEffect(() => {
+    setTotalMessages(null);
+    if (!accountId) return;
+    let live = true;
+    getAccount(accountId)
+      .then((full) => {
+        if (live) setTotalMessages(full.message_count);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [accountId]);
 
   useEffect(() => {
     if (!account) return;
@@ -123,7 +142,7 @@ export function AccountDetailModal({
           <Info term="Nomor WA" value={account.phone_number ?? 'Belum tertaut'} />
           <Info term="Metode" value={account.connection_method === 'waba' ? 'WABA' : 'QR Scan'} />
           <Info term="Percakapan" value={String(account.conversation_count)} />
-          <Info term="Total pesan" value={String(account.message_count)} />
+          <Info term="Total pesan" value={totalMessages === null ? '…' : String(totalMessages)} />
           <Info
             term="Terakhir online"
             value={
