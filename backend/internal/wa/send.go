@@ -97,9 +97,14 @@ func (m *Manager) SendText(
 	// Read the thread on the way to answering it, then type. Both are visible
 	// to the recipient and both are what a person at a phone produces — see
 	// humanize.go for why that matters.
+	// Times of each step, kept so a slow send can be traced to the step that
+	// held it. Only durations and ids are logged, never the text or the number.
+	began := time.Now()
 	m.readBeforeReplying(ctx, workspaceID, conv)
+	readDone := time.Now()
 	release := s.beginSend(ctx, chatJID, text, types.ChatPresenceMediaText)
 	defer release()
+	gateDone := time.Now()
 
 	// A reply carries the quote in an ExtendedTextMessage; a plain message is
 	// a bare Conversation string, which is what WhatsApp itself sends and what
@@ -112,8 +117,29 @@ func (m *Manager) SendText(
 		}}
 	}
 
-	resp, sendErr := s.client.SendMessage(ctx, chatJID, proto.Clone(payload).(*waE2E.Message),
+	// One attempt may wait this long and no longer. Without a bound a send that
+	// WhatsApp never answers held this number's gate for two minutes, and every
+	// message behind it sat on a clock. The same message id goes out again from
+	// retryText, so a first attempt that did arrive is not delivered twice.
+	sendCtx, cancelSend := context.WithTimeout(ctx, sendAttemptTimeout)
+	resp, sendErr := s.client.SendMessage(sendCtx, chatJID, proto.Clone(payload).(*waE2E.Message),
 		whatsmeow.SendRequestExtra{ID: msgID})
+	cancelSend()
+	sentDone := time.Now()
+	defer func() {
+		total := time.Since(began)
+		if total < slowSendLog {
+			return
+		}
+		s.log.Warn("slow send",
+			"message_id", msg.ID,
+			"total_ms", total.Milliseconds(),
+			"read_receipt_ms", readDone.Sub(began).Milliseconds(),
+			"gate_and_typing_ms", gateDone.Sub(readDone).Milliseconds(),
+			"whatsapp_ms", sentDone.Sub(gateDone).Milliseconds(),
+			"finish_ms", time.Since(sentDone).Milliseconds(),
+			"failed", sendErr != nil)
+	}()
 
 	if sendErr != nil {
 		if transientSendError(sendErr) {
@@ -127,6 +153,13 @@ func (m *Manager) SendText(
 	}
 	return m.finishSent(ctx, workspaceID, conv, msg, resp.Timestamp), nil
 }
+
+const (
+	// sendAttemptTimeout bounds one attempt at handing a text to WhatsApp.
+	sendAttemptTimeout = 45 * time.Second
+	// slowSendLog is the total time above which a send is logged with its steps.
+	slowSendLog = 15 * time.Second
+)
 
 // sendRetryWaits is the pause before each background retry of a text message
 // that failed on a passing fault: about eight minutes in all, which outlasts
