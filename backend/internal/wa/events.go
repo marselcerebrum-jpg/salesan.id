@@ -417,6 +417,7 @@ func (s *Session) handleMessage(evt *events.Message) {
 	default:
 		if _, err := s.persistMessage(ctx, evt, ""); err != nil {
 			s.log.Error("persist incoming message", "wa_id", evt.Info.ID, "err", err)
+			s.retryIncoming(evt)
 		}
 	}
 }

@@ -83,6 +83,9 @@ type Manager struct {
 	rootCtx context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
+
+	// incomingRetrySlots caps how many failed incoming saves wait for a retry.
+	incomingRetrySlots *slotCounter
 }
 
 // NewManager opens whatsmeow's device store and runs its migrations.
@@ -164,6 +167,8 @@ func NewManager(ctx context.Context, cfg *config.Config, repo *repository.Repo, 
 		sessions:  map[uuid.UUID]*Session{},
 		rootCtx:   rootCtx,
 		cancel:    cancel,
+
+		incomingRetrySlots: newSlotCounter(incomingRetryQueue),
 	}, nil
 }
 
@@ -206,11 +211,16 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 	}
 	m.log.Info("restoring whatsapp sessions", "count", len(accounts))
 
-	for _, acc := range accounts {
-		acc := acc
+	for i, acc := range accounts {
+		acc, wait := acc, restoreDelay(i)
 		m.wg.Add(1)
 		go func() {
 			defer m.wg.Done()
+			select {
+			case <-time.After(wait):
+			case <-m.rootCtx.Done():
+				return
+			}
 			if err := m.restore(acc); err != nil {
 				m.log.Error("restore session failed", "account_id", acc.ID, "err", err)
 				m.setStatus(acc.ID, acc.WorkspaceID, models.AccountStatusError, err.Error())
@@ -218,6 +228,20 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 		}()
 	}
 	return nil
+}
+
+// restoreStagger is the gap between one number reconnecting and the next after
+// a restart.
+//
+// All of them used to dial at once. Each reconnect pulls its queued messages and
+// then runs its contact, group and label sync, so 45 numbers together held the
+// database long enough for incoming saves to time out (2 on 10 Dec, 16 on 2 Dec,
+// 20 on 1 Dec). Spread over about a minute and a half, the same work fits.
+const restoreStagger = 2 * time.Second
+
+// restoreDelay is how long the i-th account waits before reconnecting.
+func restoreDelay(i int) time.Duration {
+	return time.Duration(i) * restoreStagger
 }
 
 func (m *Manager) restore(acc repository.AccountRef) error {
