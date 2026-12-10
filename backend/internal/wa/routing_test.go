@@ -87,3 +87,43 @@ func TestEditAndPollUpdateTakePrecedence(t *testing.T) {
 		t.Errorf("poll vote routed to %q, want %q", got, routePollUpdate)
 	}
 }
+
+// An edit WhatsApp sends encrypted used to be stored as its own bubble reading
+// "[pesan tidak didukung]" while the edited text never arrived.
+func TestEncryptedEditIsRoutedToBeOpened(t *testing.T) {
+	msg := &waE2E.Message{SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+		SecretEncType: waE2E.SecretEncryptedMessage_MESSAGE_EDIT.Enum(),
+	}}
+	if got := routeMessage(msg, false); got != routeSecretEdit {
+		t.Fatalf("encrypted edit routed to %q, want %q", got, routeSecretEdit)
+	}
+
+	// Other secret payloads (polls, events) are not edits of a message.
+	other := &waE2E.Message{SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+		SecretEncType: waE2E.SecretEncryptedMessage_POLL_EDIT.Enum(),
+	}}
+	if got := routeMessage(other, false); got == routeSecretEdit {
+		t.Fatalf("a poll edit must not be routed as a message edit")
+	}
+}
+
+func TestAsEditMessageAcceptsBothShapes(t *testing.T) {
+	target := &waCommon.MessageKey{ID: proto.String("ABC123")}
+
+	// Opened payload is just the new content.
+	plain := &waE2E.Message{Conversation: proto.String("halo min, izin bertanya")}
+	got := asEditMessage(target, plain).GetProtocolMessage()
+	if got.GetKey().GetID() != "ABC123" || got.GetEditedMessage().GetConversation() != "halo min, izin bertanya" {
+		t.Fatalf("plain content not wrapped: %+v", got)
+	}
+
+	// Opened payload is already the protocol message, with no key of its own.
+	wrapped := &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+		EditedMessage: plain,
+	}}
+	got = asEditMessage(target, wrapped).GetProtocolMessage()
+	if got.GetKey().GetID() != "ABC123" || got.GetEditedMessage() == nil {
+		t.Fatalf("protocol form lost its target: %+v", got)
+	}
+}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/types"
@@ -372,6 +373,42 @@ func (s *Session) handleMessageEdit(ctx context.Context, evt *events.Message) {
 	if err := s.mgr.repo.RefreshConversationHead(ctx, updated.ConversationID); err == nil {
 		s.mgr.refreshConversation(ctx, s.WorkspaceID, updated.ConversationID)
 	}
+}
+
+// handleSecretEdit opens an encrypted edit and applies it like any other.
+//
+// When it cannot be opened (the original message is older than what we hold the
+// secret for, or never carried one) nothing is stored: the alternative is a
+// "[pesan tidak didukung]" bubble that says nothing and cannot be fixed later.
+func (s *Session) handleSecretEdit(ctx context.Context, evt *events.Message) {
+	decrypted, err := s.client.DecryptSecretEncryptedMessage(ctx, evt)
+	if err != nil {
+		s.log.Warn("cannot open encrypted edit", "wa_id", evt.Info.ID, "err", err)
+		return
+	}
+	target := evt.Message.GetSecretEncryptedMessage().GetTargetMessageKey()
+	opened := *evt
+	opened.Message = asEditMessage(target, decrypted)
+	s.handleMessageEdit(ctx, &opened)
+}
+
+// asEditMessage puts an opened edit into the shape handleMessageEdit reads: a
+// protocol message naming the target and carrying the new content.
+//
+// The opened payload is either already that protocol message or just the new
+// content, and the library documents neither, so both are accepted.
+func asEditMessage(target *waCommon.MessageKey, opened *waE2E.Message) *waE2E.Message {
+	if p := opened.GetProtocolMessage(); p != nil && p.GetEditedMessage() != nil {
+		if p.GetKey() == nil {
+			p.Key = target
+		}
+		return opened
+	}
+	return &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+		Key:           target,
+		EditedMessage: opened,
+	}}
 }
 
 // handleMessageRevoke applies a delete-for-everyone from either side.

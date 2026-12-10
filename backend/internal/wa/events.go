@@ -345,6 +345,9 @@ const (
 	routeReaction messageRoute = "reaction"
 	// routePin points the chat at a message already in the thread.
 	routePin messageRoute = "pin"
+	// routeSecretEdit is an edit WhatsApp sent encrypted under the original
+	// message's secret. It has to be opened before it can be applied.
+	routeSecretEdit messageRoute = "secret-edit"
 )
 
 // routeMessage decides what kind of event this is.
@@ -368,6 +371,14 @@ func routeMessage(msg *waE2E.Message, isEdit bool) messageRoute {
 	// the message it points at would still not be marked.
 	if msg.GetPinInChatMessage() != nil {
 		return routePin
+	}
+	// WhatsApp now sends many edits encrypted instead of as a protocol message.
+	// Left alone they were stored as a second bubble reading "[pesan tidak
+	// didukung]" and the edited text never arrived. The nil check matters for
+	// the same reason as the revoke check below: the enum has a zero value.
+	if sec := msg.GetSecretEncryptedMessage(); sec != nil &&
+		sec.GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+		return routeSecretEdit
 	}
 	// Edits and deletions change a message already in the thread. They arrive
 	// as protocol messages, which extractContent skips, so they have to be
@@ -395,6 +406,8 @@ func (s *Session) handleMessage(evt *events.Message) {
 		s.handlePollUpdate(ctx, evt)
 	case routeEdit:
 		s.handleMessageEdit(ctx, evt)
+	case routeSecretEdit:
+		s.handleSecretEdit(ctx, evt)
 	case routeRevoke:
 		s.handleMessageRevoke(ctx, evt)
 	case routeReaction:
